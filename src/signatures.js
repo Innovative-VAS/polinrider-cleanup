@@ -256,3 +256,77 @@ export function isFaFamilyName(basename) {
 export function isFontDropSidecar(basename) {
   return typeof basename === "string" && FONT_DROP_SIDECARS.includes(basename.toLowerCase());
 }
+
+// ─── Variant-agnostic structural indicators (2026-12 wave) ─────────────────────
+//
+// Observed: ~30 normal-looking lines, then — on the SAME line as the last real
+// statement — hundreds of tabs/spaces, then ~34 KB of obfuscated JavaScript. The
+// payload is invisible in editors and PR diffs. It was dropped in extensionless
+// files (`init`, `initiate`) and appended to config files, and wired in through
+// package.json scripts such as `node initiate && next dev`. None of the named
+// signatures above match it, so this layer detects the SHAPE, not a name: it
+// keeps working when the malware rotates its identifiers and seeds.
+//
+// Pure data + side-effect-free helpers, like the rest of this module.
+
+export const HIDDEN_PAYLOAD = { minLineLength: 2000, minPaddingRun: 40, minTailLength: 200 };
+
+// A padding run, then at least 200 more characters, all on one line.
+export const HIDDEN_PAYLOAD_RE = /[ \t]{40,}\S[^\n]{199,}/;
+
+// Obfuscator string table: ['8bdee4e6f1d5f8','d4cbe3c7f6', ...]
+export const HEX_STRING_TABLE_RE = /\[\s*(?:'[0-9a-f]{6,}'\s*,\s*){8,}/;
+
+// Loader that receives the host's `global` and `require` (gives it fs, net, child_process).
+export const GLOBAL_REQUIRE_TRAILER_RE = /\(\s*global\s*,\s*require\s*\)\s*;?\s*$/;
+
+export const DYNAMIC_EXEC_RE = /\b(?:eval|Function|child_process|require)\b/;
+
+// Documentation/data files cannot execute and legitimately contain long padded
+// lines (prettier-aligned tables). Exempt from the padding rule only.
+export const NON_EXECUTABLE_EXTENSIONS = [
+  ".md", ".mdx", ".txt", ".csv", ".svg", ".map", ".lock", ".log", ".json",
+];
+
+/**
+ * Look for code hidden after a padding run on one very long line.
+ * @param {string} text file contents (read as inert text)
+ * @returns {{line:number,column:number,tailLength:number,corroborated:boolean}|null}
+ *   `corroborated` = the hidden tail also has an obfuscation/loader fingerprint
+ *   (hex string table, (global, require) trailer, or eval/Function/require).
+ */
+export function analyzeHiddenPayload(text) {
+  if (typeof text !== "string" || text.length < HIDDEN_PAYLOAD.minLineLength) return null;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length < HIDDEN_PAYLOAD.minLineLength) continue;
+    const m = HIDDEN_PAYLOAD_RE.exec(line);
+    if (!m) continue;
+    const tail = line.slice(m.index);
+    const corroborated =
+      HEX_STRING_TABLE_RE.test(tail) ||
+      GLOBAL_REQUIRE_TRAILER_RE.test(tail.trimEnd()) ||
+      DYNAMIC_EXEC_RE.test(tail);
+    return { line: i + 1, column: m.index + 1, tailLength: tail.length, corroborated };
+  }
+  return null;
+}
+
+/**
+ * Relative files that a package.json script command runs with plain `node`,
+ * e.g. "node initiate && next dev" -> ["initiate"]. URLs, `-e`, variables ignored.
+ */
+export function localNodeTargets(cmd) {
+  if (typeof cmd !== "string") return [];
+  const out = [];
+  const re = /(?:^|&&|\|\||;|\|)\s*node\s+((?:--?[\w-]+(?:=\S+)?\s+)*)([^\s&|;]+)/g;
+  let m;
+  while ((m = re.exec(cmd))) {
+    if (/(?:^|\s)(?:-e|-p|--eval|--print)(?:\s|=|$)/.test(m[1])) continue; // inline code, no file
+    const target = m[2];
+    if (target.startsWith("-") || target.includes("$") || target.includes("://")) continue;
+    out.push(target);
+  }
+  return out;
+}

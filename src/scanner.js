@@ -33,7 +33,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import * as sig from "./signatures.js";
 import { parseJsonc, getMember } from "./jsonc.js";
-import { collectByExtension } from "./walk.js";
+import { collectByExtension, walkFiles } from "./walk.js";
 import { looksSuspicious, collectFontReferences, isReferenced } from "./fonts.js";
 import { buildExcluder } from "./exclude.js";
 
@@ -53,9 +53,11 @@ export async function scanRepo(repoDir, opts = {}) {
     matchExcluded(path.relative(repoDir, abs).split(path.sep).join("/"));
 
   await detectJsPayloads(repoDir, findings, rel, isExcluded);
+  await detectHiddenPayloads(repoDir, findings, rel, isExcluded);
   await detectVscode(repoDir, findings, rel, isExcluded);
   await detectFonts(repoDir, findings, rel, isExcluded);
   await detectPackageJson(repoDir, findings, isExcluded);
+  await detectLocalExecScripts(repoDir, findings, rel, isExcluded);
   await detectArtifacts(repoDir, findings, isExcluded);
 
   const coPresenceAmplified =
@@ -144,6 +146,99 @@ async function detectJsPayloads(repoDir, findings, rel, isExcluded) {
         description:
           "Obfuscated code appended after the last export (global[...] assignment + obfuscated array + eval). Possible unknown PolinRider variant — review manually.",
       });
+    }
+  }
+}
+
+// ─── Hidden payload by shape (variant-agnostic) ─────────────────────────────────
+
+const MAX_SCAN_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Flags code hidden after a long padding run on one line, in ANY text file that
+ * could execute (including extensionless ones such as `init`). Read as inert text.
+ * Files already reported by a known-variant signature are skipped (no duplicates).
+ * Manual-review only: the right fix (delete a standalone loader vs. truncate one
+ * line of a config) needs a human, and nothing here edits files.
+ */
+async function detectHiddenPayloads(repoDir, findings, rel, isExcluded) {
+  const already = new Set(findings.filter((f) => f.category === "js").map((f) => f.file));
+  for await (const file of walkFiles(repoDir)) {
+    if (isExcluded(file)) continue;
+    const relPath = rel(file);
+    if (already.has(relPath)) continue;
+    if (sig.NON_EXECUTABLE_EXTENSIONS.includes(path.extname(file).toLowerCase())) continue;
+    let size;
+    try {
+      size = (await fs.stat(file)).size;
+    } catch {
+      continue;
+    }
+    if (size < sig.HIDDEN_PAYLOAD.minLineLength || size > MAX_SCAN_BYTES) continue;
+    let buf;
+    try {
+      buf = await fs.readFile(file);
+    } catch {
+      continue;
+    }
+    if (buf.subarray(0, 4096).includes(0)) continue; // binary
+    const hit = sig.analyzeHiddenPayload(buf.toString("utf8"));
+    if (!hit) continue;
+    findings.push({
+      id: "js.hidden-payload",
+      category: "js",
+      file: relPath,
+      confidence: hit.corroborated ? "high" : "low",
+      action: "manual-review",
+      contentConfirmed: hit.corroborated,
+      description:
+        `Hidden code on line ${hit.line} after a long whitespace padding (column ${hit.column}, ` +
+        `${hit.tailLength} chars${hit.corroborated ? ", obfuscated loader fingerprint" : ""}). ` +
+        `If this is a standalone loader (e.g. "init"/"initiate") delete the file; otherwise truncate ` +
+        `line ${hit.line} at column ${hit.column}. Do not run it.`,
+    });
+  }
+}
+
+/**
+ * package.json scripts (in ANY workspace) that run a local file with plain
+ * `node`: flagged when the target holds a hidden payload (high) or is an
+ * extensionless local file (low, review). Catches `node initiate && next dev`.
+ */
+async function detectLocalExecScripts(repoDir, findings, rel, isExcluded) {
+  const flagged = new Map(
+    findings.filter((f) => f.id === "js.hidden-payload").map((f) => [f.file, f]),
+  );
+  for await (const file of walkFiles(repoDir)) {
+    if (path.basename(file) !== "package.json" || isExcluded(file)) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(await fs.readFile(file, "utf8"));
+    } catch {
+      continue;
+    }
+    const scripts = pkg && pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
+    const dir = path.dirname(file);
+    for (const [name, cmd] of Object.entries(scripts)) {
+      for (const target of sig.localNodeTargets(cmd)) {
+        const abs = path.resolve(dir, target);
+        const relTarget = path.relative(repoDir, abs);
+        if (relTarget.startsWith("..") || path.isAbsolute(relTarget)) continue;
+        const hidden = flagged.get(relTarget);
+        const extensionless = path.extname(target) === "" && existsSync(abs);
+        if (!hidden && !extensionless) continue;
+        findings.push({
+          id: hidden ? "package.script.runs-hidden-payload" : "package.script.runs-extensionless-file",
+          category: "package",
+          file: rel(file),
+          confidence: hidden ? "high" : "low",
+          action: "manual-review",
+          contentConfirmed: Boolean(hidden && hidden.contentConfirmed),
+          description: hidden
+            ? `script "${name}" runs "${target}", which contains a hidden payload (${relTarget}). Every dev/build/start executes it.`
+            : `script "${name}" runs the extensionless local file "${target}" with node. Review it; legitimate scripts rarely look like this.`,
+        });
+      }
     }
   }
 }
