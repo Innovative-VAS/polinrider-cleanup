@@ -284,6 +284,10 @@ var require_resolveCommand = __commonJS({
     var path12 = __require("path");
     var which = require_which();
     var getPathKey = require_path_key();
+    function getPathExt(env) {
+      const key = Object.keys(env).find((name) => name.toUpperCase() === "PATHEXT");
+      return key ? env[key] : void 0;
+    }
     function resolveCommandAttempt(parsed, withoutPathExt) {
       const env = parsed.options.env || process.env;
       const cwd = process.cwd();
@@ -299,7 +303,7 @@ var require_resolveCommand = __commonJS({
       try {
         resolved = which.sync(parsed.command, {
           path: env[getPathKey({ env })],
-          pathExt: withoutPathExt ? path12.delimiter : void 0
+          pathExt: withoutPathExt ? path12.delimiter : getPathExt(env)
         });
       } catch (e) {
       } finally {
@@ -323,24 +327,57 @@ var require_resolveCommand = __commonJS({
 var require_escape = __commonJS({
   "node_modules/cross-spawn/lib/util/escape.js"(exports, module) {
     "use strict";
-    var metaCharsRegExp = /([()\][%!^"`<>&|;, *?])/g;
+    var metaCharsRegExp = /([()\][!^"`<>&|;, *?])/g;
+    var lineBreakRegExp = /[\r\n]/;
+    function assertNoLineBreaks(arg) {
+      if (lineBreakRegExp.test(arg)) {
+        throw new TypeError("The command and its arguments cannot contain line breaks when executed through cmd.exe");
+      }
+    }
+    function escapePercent(arg) {
+      return arg.replace(/%/g, "%%cd:~,%");
+    }
+    function quoteArgument(arg, escapedQuote) {
+      let quoted = '"';
+      let backslashes = 0;
+      for (const char of arg) {
+        if (char === "\\") {
+          backslashes += 1;
+          continue;
+        }
+        if (char === '"') {
+          quoted += "\\".repeat(backslashes * 2) + escapedQuote;
+        } else {
+          quoted += "\\".repeat(backslashes) + char;
+        }
+        backslashes = 0;
+      }
+      return `${quoted}${"\\".repeat(backslashes * 2)}"`;
+    }
     function escapeCommand(arg) {
-      arg = arg.replace(metaCharsRegExp, "^$1");
+      assertNoLineBreaks(arg);
+      return `"${escapePercent(arg)}"`;
+    }
+    function escapeArgument(arg) {
+      arg = `${arg}`;
+      assertNoLineBreaks(arg);
+      arg = quoteArgument(arg, '\\"');
+      arg = escapePercent(arg.replace(metaCharsRegExp, "^$1"));
       return arg;
     }
-    function escapeArgument(arg, doubleEscapeMetaChars) {
+    function escapeBatchCommand(arg) {
+      assertNoLineBreaks(arg);
+      return `"${escapePercent(arg)}"`;
+    }
+    function escapeBatchArgument(arg) {
       arg = `${arg}`;
-      arg = arg.replace(/(?=(\\+?)?)\1"/g, '$1$1\\"');
-      arg = arg.replace(/(?=(\\+?)?)\1$/, "$1$1");
-      arg = `"${arg}"`;
-      arg = arg.replace(metaCharsRegExp, "^$1");
-      if (doubleEscapeMetaChars) {
-        arg = arg.replace(metaCharsRegExp, "^$1");
-      }
-      return arg;
+      assertNoLineBreaks(arg);
+      return escapePercent(quoteArgument(arg, '""'));
     }
     module.exports.command = escapeCommand;
     module.exports.argument = escapeArgument;
+    module.exports.batchCommand = escapeBatchCommand;
+    module.exports.batchArgument = escapeBatchArgument;
   }
 });
 
@@ -385,8 +422,14 @@ var require_readShebang = __commonJS({
       try {
         fd = fs7.openSync(command, "r");
         fs7.readSync(fd, buffer, 0, size, 0);
-        fs7.closeSync(fd);
       } catch (e) {
+      } finally {
+        if (fd !== void 0) {
+          try {
+            fs7.closeSync(fd);
+          } catch (e) {
+          }
+        }
       }
       return shebangCommand(buffer.toString());
     }
@@ -404,7 +447,8 @@ var require_parse = __commonJS({
     var readShebang = require_readShebang();
     var isWin = process.platform === "win32";
     var isExecutableRegExp = /\.(?:com|exe)$/i;
-    var isCmdShimRegExp = /node_modules[\\/].bin[\\/][^\\/]+\.cmd$/i;
+    var isBatchFileRegExp = /\.(?:bat|cmd)$/i;
+    var trailingDotsAndSpacesRegExp = /[.\s]+$/;
     function detectShebang(parsed) {
       parsed.file = resolveCommand(parsed);
       const shebang = parsed.file && readShebang(parsed.file);
@@ -415,19 +459,32 @@ var require_parse = __commonJS({
       }
       return parsed.file;
     }
+    function isBatchFile(parsed, commandFile) {
+      if (commandFile) {
+        return isBatchFileRegExp.test(commandFile.replace(trailingDotsAndSpacesRegExp, ""));
+      }
+      const command = parsed.command.replace(trailingDotsAndSpacesRegExp, "");
+      const file = command !== parsed.command ? resolveCommand(Object.assign({}, parsed, { command })) : null;
+      return isBatchFileRegExp.test(file || command);
+    }
     function parseNonShell(parsed) {
       if (!isWin) {
         return parsed;
       }
+      parsed.command = parsed.command.replace(/"/g, "");
       const commandFile = detectShebang(parsed);
       const needsShell = !isExecutableRegExp.test(commandFile);
       if (parsed.options.forceShell || needsShell) {
-        const needsDoubleEscapeMetaChars = isCmdShimRegExp.test(commandFile);
         parsed.command = path12.normalize(parsed.command);
-        parsed.command = escape.command(parsed.command);
-        parsed.args = parsed.args.map((arg) => escape.argument(arg, needsDoubleEscapeMetaChars));
+        if (isBatchFile(parsed, commandFile)) {
+          parsed.command = escape.batchCommand(commandFile ? path12.normalize(commandFile) : parsed.command);
+          parsed.args = parsed.args.map((arg) => escape.batchArgument(arg));
+        } else {
+          parsed.command = escape.command(parsed.command);
+          parsed.args = parsed.args.map((arg) => escape.argument(arg));
+        }
         const shellCommand = [parsed.command].concat(parsed.args).join(" ");
-        parsed.args = ["/d", "/s", "/c", `"${shellCommand}"`];
+        parsed.args = ["/d", "/e:on", "/v:off", "/s", "/c", `"${shellCommand}"`];
         parsed.command = process.env.comspec || "cmd.exe";
         parsed.options.windowsVerbatimArguments = true;
       }
@@ -770,6 +827,49 @@ function isFaFamilyName(basename) {
 function isFontDropSidecar(basename) {
   return typeof basename === "string" && FONT_DROP_SIDECARS.includes(basename.toLowerCase());
 }
+var HIDDEN_PAYLOAD = { minLineLength: 2e3, minPaddingRun: 40, minTailLength: 200 };
+var HIDDEN_PAYLOAD_RE = /[ \t]{40,}\S[^\n]{199,}/;
+var HEX_STRING_TABLE_RE = /\[\s*(?:'[0-9a-f]{6,}'\s*,\s*){8,}/;
+var GLOBAL_REQUIRE_TRAILER_RE = /\(\s*global\s*,\s*require\s*\)\s*;?\s*$/;
+var DYNAMIC_EXEC_RE = /\b(?:eval|Function|child_process|require)\b/;
+var NON_EXECUTABLE_EXTENSIONS = [
+  ".md",
+  ".mdx",
+  ".txt",
+  ".csv",
+  ".svg",
+  ".map",
+  ".lock",
+  ".log",
+  ".json"
+];
+function analyzeHiddenPayload(text) {
+  if (typeof text !== "string" || text.length < HIDDEN_PAYLOAD.minLineLength) return null;
+  const lines = text.split("\n");
+  for (let i2 = 0; i2 < lines.length; i2++) {
+    const line = lines[i2];
+    if (line.length < HIDDEN_PAYLOAD.minLineLength) continue;
+    const m = HIDDEN_PAYLOAD_RE.exec(line);
+    if (!m) continue;
+    const tail = line.slice(m.index);
+    const corroborated = HEX_STRING_TABLE_RE.test(tail) || GLOBAL_REQUIRE_TRAILER_RE.test(tail.trimEnd()) || DYNAMIC_EXEC_RE.test(tail);
+    return { line: i2 + 1, column: m.index + 1, tailLength: tail.length, corroborated };
+  }
+  return null;
+}
+function localNodeTargets(cmd) {
+  if (typeof cmd !== "string") return [];
+  const out = [];
+  const re = /(?:^|&&|\|\||;|\|)\s*node\s+((?:--?[\w-]+(?:=\S+)?\s+)*)([^\s&|;]+)/g;
+  let m;
+  while (m = re.exec(cmd)) {
+    if (/(?:^|\s)(?:-e|-p|--eval|--print)(?:\s|=|$)/.test(m[1])) continue;
+    const target = m[2];
+    if (target.startsWith("-") || target.includes("$") || target.includes("://")) continue;
+    out.push(target);
+  }
+  return out;
+}
 
 // src/jsonc.js
 function parseJsonc(text) {
@@ -1078,9 +1178,11 @@ async function scanRepo(repoDir, opts = {}) {
   const matchExcluded = buildExcluder(opts.exclude);
   const isExcluded = (abs) => matchExcluded(path3.relative(repoDir, abs).split(path3.sep).join("/"));
   await detectJsPayloads(repoDir, findings, rel, isExcluded);
+  await detectHiddenPayloads(repoDir, findings, rel, isExcluded);
   await detectVscode(repoDir, findings, rel, isExcluded);
   await detectFonts(repoDir, findings, rel, isExcluded);
   await detectPackageJson(repoDir, findings, isExcluded);
+  await detectLocalExecScripts(repoDir, findings, rel, isExcluded);
   await detectArtifacts(repoDir, findings, isExcluded);
   const coPresenceAmplified = existsSync(path3.join(repoDir, ".vscode", "tasks.json")) && existsSync(path3.join(repoDir, ".vscode", "launch.json")) && FONT_DIRS.some((d) => existsSync(path3.join(repoDir, d)));
   const hasContentConfirmed = findings.some((f) => f.contentConfirmed);
@@ -1147,6 +1249,76 @@ async function detectJsPayloads(repoDir, findings, rel, isExcluded) {
         contentConfirmed: false,
         description: "Obfuscated code appended after the last export (global[...] assignment + obfuscated array + eval). Possible unknown PolinRider variant \u2014 review manually."
       });
+    }
+  }
+}
+var MAX_SCAN_BYTES = 5 * 1024 * 1024;
+async function detectHiddenPayloads(repoDir, findings, rel, isExcluded) {
+  const already = new Set(findings.filter((f) => f.category === "js").map((f) => f.file));
+  for await (const file of walkFiles(repoDir)) {
+    if (isExcluded(file)) continue;
+    const relPath = rel(file);
+    if (already.has(relPath)) continue;
+    if (NON_EXECUTABLE_EXTENSIONS.includes(path3.extname(file).toLowerCase())) continue;
+    let size;
+    try {
+      size = (await fs3.stat(file)).size;
+    } catch {
+      continue;
+    }
+    if (size < HIDDEN_PAYLOAD.minLineLength || size > MAX_SCAN_BYTES) continue;
+    let buf;
+    try {
+      buf = await fs3.readFile(file);
+    } catch {
+      continue;
+    }
+    if (buf.subarray(0, 4096).includes(0)) continue;
+    const hit = analyzeHiddenPayload(buf.toString("utf8"));
+    if (!hit) continue;
+    findings.push({
+      id: "js.hidden-payload",
+      category: "js",
+      file: relPath,
+      confidence: hit.corroborated ? "high" : "low",
+      action: "manual-review",
+      contentConfirmed: hit.corroborated,
+      description: `Hidden code on line ${hit.line} after a long whitespace padding (column ${hit.column}, ${hit.tailLength} chars${hit.corroborated ? ", obfuscated loader fingerprint" : ""}). If this is a standalone loader (e.g. "init"/"initiate") delete the file; otherwise truncate line ${hit.line} at column ${hit.column}. Do not run it.`
+    });
+  }
+}
+async function detectLocalExecScripts(repoDir, findings, rel, isExcluded) {
+  const flagged = new Map(
+    findings.filter((f) => f.id === "js.hidden-payload").map((f) => [f.file, f])
+  );
+  for await (const file of walkFiles(repoDir)) {
+    if (path3.basename(file) !== "package.json" || isExcluded(file)) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(await fs3.readFile(file, "utf8"));
+    } catch {
+      continue;
+    }
+    const scripts = pkg && pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
+    const dir = path3.dirname(file);
+    for (const [name, cmd] of Object.entries(scripts)) {
+      for (const target of localNodeTargets(cmd)) {
+        const abs = path3.resolve(dir, target);
+        const relTarget = path3.relative(repoDir, abs);
+        if (relTarget.startsWith("..") || path3.isAbsolute(relTarget)) continue;
+        const hidden2 = flagged.get(relTarget);
+        const extensionless = path3.extname(target) === "" && existsSync(abs);
+        if (!hidden2 && !extensionless) continue;
+        findings.push({
+          id: hidden2 ? "package.script.runs-hidden-payload" : "package.script.runs-extensionless-file",
+          category: "package",
+          file: rel(file),
+          confidence: hidden2 ? "high" : "low",
+          action: "manual-review",
+          contentConfirmed: Boolean(hidden2 && hidden2.contentConfirmed),
+          description: hidden2 ? `script "${name}" runs "${target}", which contains a hidden payload (${relTarget}). Every dev/build/start executes it.` : `script "${name}" runs the extensionless local file "${target}" with node. Review it; legitimate scripts rarely look like this.`
+        });
+      }
     }
   }
 }
