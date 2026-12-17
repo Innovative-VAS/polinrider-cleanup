@@ -62,7 +62,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Innovative-VAS/polinrider-cleanup@v1
         with:
           mode: check   # check | fix | pr
@@ -86,7 +86,7 @@ commit** — overwriting it the same silent way it was injected. Set `amend: tru
 (it implies commit-back, so `mode: fix` alone is enough):
 
 ```yaml
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0         # REQUIRED — see below
       - uses: Innovative-VAS/polinrider-cleanup@v1
@@ -152,7 +152,7 @@ emit a SARIF report for the **Security** tab:
         with:
           mode: check
           sarif-file: polinrider.sarif
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: polinrider.sarif
@@ -219,7 +219,7 @@ jobs:
       AUTO_MERGE: "true"
       MERGE_METHOD: rebase
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Innovative-VAS/polinrider-cleanup@v1
         with:
           mode: pr
