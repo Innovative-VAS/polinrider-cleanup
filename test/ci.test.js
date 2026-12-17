@@ -46,7 +46,15 @@ function setInputs(inputs) {
   }
 }
 
-/** Run the action against a workspace dir; returns { code, outputs, summary }. */
+/**
+ * Run the action against a workspace dir; returns { code, outputs, summary, log }.
+ *
+ * run() reports findings as GitHub workflow commands (`::error file=...::`) on
+ * stdout. Under the Actions runner, any such line in a job's output becomes a
+ * real annotation, so letting these fixture findings through would make every
+ * CI and Release run show fake "PolinRider malware" alerts for files that only
+ * exist in temp repos. Capture the output instead; tests can assert on `log`.
+ */
 async function runAction(workspace, inputs = {}, extraEnv = {}) {
   const io = mkTmpDir("ci-io-");
   const outFile = path.join(io, "out");
@@ -59,7 +67,15 @@ async function runAction(workspace, inputs = {}, extraEnv = {}) {
   Object.assign(process.env, extraEnv);
   setInputs(inputs);
 
-  const code = await run();
+  const log = [];
+  const realLog = console.log;
+  console.log = (...args) => log.push(args.join(" "));
+  let code;
+  try {
+    code = await run();
+  } finally {
+    console.log = realLog;
+  }
 
   const outputs = Object.fromEntries(
     fs.readFileSync(outFile, "utf8").split("\n").filter(Boolean).map((l) => {
@@ -67,7 +83,7 @@ async function runAction(workspace, inputs = {}, extraEnv = {}) {
       return [l.slice(0, i), l.slice(i + 1)];
     }),
   );
-  return { code, outputs, summary: fs.readFileSync(sumFile, "utf8") };
+  return { code, outputs, summary: fs.readFileSync(sumFile, "utf8"), log: log.join("\n") };
 }
 
 const INFECTED_FILES = {
@@ -130,8 +146,9 @@ test("failThreshold ranks", () => {
 
 test("check: infected → exit 1 + outputs", async () => {
   const repo = await makeRepo(INFECTED_FILES);
-  const { code, outputs, summary } = await runAction(repo, { mode: "check" });
+  const { code, outputs, summary, log } = await runAction(repo, { mode: "check" });
   assert.equal(code, 1);
+  assert.match(log, /^::error file=App\.js,line=\d+,title=PolinRider malware::/m);
   assert.equal(outputs.severity, "infected");
   assert.equal(outputs.infected, "true");
   assert.equal(outputs["findings-count"], "3");
