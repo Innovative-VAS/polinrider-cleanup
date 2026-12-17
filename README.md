@@ -23,6 +23,7 @@ and opens a PR per infected repo — all inside an isolated Docker container.
 - [Setup](#setup)
 - [Running](#running)
 - [How JS payload detection works](#how-js-payload-detection-works)
+  - [Hidden payloads outside JS files](#hidden-payloads-outside-js-files)
 - [Security design](#security-design)
 - [Runtime hardening](#runtime-hardening)
 - [Options](#options)
@@ -42,7 +43,7 @@ For each repo in your org:
    - **Removes font carriers strategically.** A font is a *confirmed carrier* only when it is unreferenced, fails structural font validation (no valid magic / table directory — real fonts, including commercial `.otf` files with embedded license URLs and binary blobs, are trusted), *and* contains an appended code payload. When a carrier is found, the scanner removes the carrier plus the whole Font-Awesome-named disguise set (`fa-brands/solid/regular-…`) and its `README.md`, while **preserving clean, non-`fa-` fonts in the same directory** (only the leaf `fonts/` dir is removed if nothing clean remains). `fa-`-named fonts with **no** payload are flagged `suspicious` for manual review — never auto-removed.
    - **Deletes** `temp_auto_push.bat`, `temp_interactive_push.bat`, `config.bat`, `branch_structure.json`
    - **Fixes** `.gitignore` (removes all injected lines — `config.bat`, `temp_*.bat`, `branch_structure.json` — re-adds `.env*` patterns) and untracks committed `.env` files
-   - **Flags for manual review** (never auto-edits): impostor npm dependencies, fetch-and-exec lifecycle scripts, and any payload the detector is confident about but cannot cut safely — a `.jsx`/`.tsx` file, a file it cannot tokenize, or code with no export boundary to anchor the cut
+   - **Flags for manual review** (never auto-edits): impostor npm dependencies, fetch-and-exec lifecycle scripts, code hidden after a long whitespace padding in any file (extensionless loaders such as `init` included) and the `package.json` scripts that run it, and any payload the detector is confident about but cannot cut safely — a `.jsx`/`.tsx` file, a file it cannot tokenize, or code with no export boundary to anchor the cut
 4. **Opens a PR** on a new branch with a precise summary of every change — your branch protection rules apply, nothing merges automatically
 
 ---
@@ -372,6 +373,30 @@ rather than a variant id:
   global object, embeds a 20-byte hex address (wallet), spoofs a browser
   User-Agent, a single line over 400 characters (capability 15, 5 distinct, form 2)
 ```
+
+### Hidden payloads outside JS files
+
+A newer wave hides its loader *visually*: a few normal lines, then — on the same
+line as the last real statement — hundreds of tabs or spaces, then tens of KB of
+obfuscated code. Editors and PR diffs show nothing past the edge of the screen.
+It lands in files the JS detector never reads, such as extensionless `init` or
+`initiate`, and is wired in through a script like `node initiate && next dev`, so
+every `dev`/`build`/`start` runs it.
+
+Two detectors cover this, by shape rather than by name:
+
+| Finding | Confidence | When |
+|---|---|---|
+| `js.hidden-payload` | high | any text file has a padding run followed by hidden code on one long line, **and** the hidden part carries a loader fingerprint (hex string table, `(global, require)` trailer, `eval`/`Function`/`require`) |
+| `js.hidden-payload` | low | the same shape, with no fingerprint |
+| `package.script.runs-hidden-payload` | high | a `package.json` script, in any workspace, runs a flagged file with `node` |
+| `package.script.runs-extensionless-file` | low | a script runs an extensionless local file with `node` |
+
+A JS file the structural detector already reported is skipped, so each file
+gets one finding. Documentation and data files (`.md`, `.json`, `.csv`, `.svg`,
+`.lock`, …) are exempt, because aligned tables legitimately pad long lines.
+Both detectors are **manual review only**: whether to delete a standalone loader
+or truncate one line of a config is a human call, so nothing here edits files.
 
 ---
 
